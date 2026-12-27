@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 import streamlit as st
+import streamlit.components.v1 as components
 
 ROOT = Path(__file__).resolve().parents[1]
 UPLOAD_DIR = ROOT / "uploads"
@@ -98,63 +99,224 @@ def wav_bytes(audio, sample_rate):
     return buffer.getvalue()
 
 
-def build_custom_mix(stem_paths, volumes, separation_strength):
-    """
-    Mix the separated stems using their individual volume settings.
 
-    At 0% separation strength, play the reconstructed original mix.
-    At 100%, play the custom stem mix.
-    """
-    audio_data, sample_rate = load_stems(stem_paths)
+def make_mixer_html(stem_paths):
+    """Build a browser-side mixer: sliders change Web Audio gain nodes without Streamlit reruns."""
+    import base64
+    import json
+    import html
 
-    original_mix = np.zeros_like(audio_data[0], dtype=np.float32)
-    custom_mix = np.zeros_like(audio_data[0], dtype=np.float32)
+    tracks = []
+    for path in stem_paths:
+        raw = path.read_bytes()
+        tracks.append({
+            "name": path.stem.replace("_", " ").title(),
+            "data": "data:audio/wav;base64," + base64.b64encode(raw).decode("ascii"),
+        })
 
-    for path, stem_audio in zip(stem_paths, audio_data):
-        original_mix += stem_audio
+    tracks_json = json.dumps(tracks).replace("</", "<\\/")
+    return r"""
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; padding:16px; color:#eef2ff; background:#151d32;
+         font-family:Arial,sans-serif; }
+  .panel { border:1px solid #394766; border-radius:14px; padding:18px;
+           background:linear-gradient(145deg,#202c49,#151d32); }
+  h3 { margin:0 0 14px; font-size:18px; }
+  .track { padding:12px 0; border-bottom:1px solid #34415e; }
+  .track:last-child { border-bottom:0; }
+  .track-head { display:flex; justify-content:space-between; gap:12px;
+                align-items:center; margin-bottom:8px; font-weight:600; }
+  .value { color:#a9c7ff; font-variant-numeric:tabular-nums; }
+  input[type=range] { width:100%; accent-color:#79a9ff; cursor:pointer; }
+  .controls { display:flex; align-items:center; gap:10px; flex-wrap:wrap;
+              margin-top:16px; }
+  button { border:0; border-radius:9px; padding:10px 15px; color:#10182b;
+           background:#9fc2ff; font-weight:700; cursor:pointer; }
+  button:disabled { opacity:.5; cursor:wait; }
+  .secondary { color:#eaf0ff; background:#344563; }
+  .time { color:#bac6df; font-size:13px; min-width:94px; text-align:center; }
+  #seek { flex:1; min-width:150px; }
+  #status { color:#bac6df; font-size:12px; margin-top:10px; }
+</style>
+</head>
+<body>
+<div class="panel">
+  <h3>🎚️ Live audio mixer</h3>
+  <div id="tracks"></div>
+  <div class="controls">
+    <button id="play" disabled>Loading audio…</button>
+    <span class="time" id="current">0:00</span>
+    <input id="seek" type="range" min="0" max="1000" value="0" disabled>
+    <span class="time" id="duration">0:00</span>
+  </div>
+  <div class="controls">
+    <button id="download" class="secondary" disabled>Download current mix (WAV)</button>
+  </div>
+  <div id="status">Loading separated tracks into your browser…</div>
+</div>
+<script>
+const tracks = __TRACKS__;
+const trackBox = document.getElementById('tracks');
+const playBtn = document.getElementById('play');
+const seek = document.getElementById('seek');
+const statusEl = document.getElementById('status');
+const downloadBtn = document.getElementById('download');
+const currentEl = document.getElementById('current');
+const durationEl = document.getElementById('duration');
+let ctx, decoded = [], gains = [], sources = [];
+let duration = 0, startAt = 0, offset = 0, playing = false, raf = null;
 
-        volume = volumes.get(path.stem, 100) / 100.0
-        custom_mix += stem_audio * volume
-
-    strength = separation_strength / 100.0
-    final_mix = (
-        original_mix * (1.0 - strength)
-        + custom_mix * strength
-    )
-
-    # Apply peak protection only when the combined mix would clip.
-    peak = float(np.max(np.abs(final_mix))) if final_mix.size else 0.0
-    if peak > 1.0:
-        final_mix = final_mix / peak
-
-    return final_mix, sample_rate
-
-
-def create_adjusted_stems(stem_paths, volumes, output_folder):
-    """Create separately downloadable stems with the selected volume levels."""
-    audio_data, sample_rate = load_stems(stem_paths)
-    output_folder.mkdir(parents=True, exist_ok=True)
-
-    adjusted_files = []
-
-    for path, audio in zip(stem_paths, audio_data):
-        volume = volumes.get(path.stem, 100) / 100.0
-        adjusted = audio * volume
-
-        peak = float(np.max(np.abs(adjusted))) if adjusted.size else 0.0
-        if peak > 1.0:
-            adjusted = adjusted / peak
-
-        output_path = output_folder / f"{path.stem}_adjusted.wav"
-        sf.write(
-            output_path,
-            np.clip(adjusted, -1.0, 1.0),
-            sample_rate,
-            subtype="PCM_16",
-        )
-        adjusted_files.append(output_path)
-
-    return adjusted_files
+function timeText(s) {
+  s = Math.max(0, Math.floor(s));
+  return Math.floor(s/60) + ':' + String(s%60).padStart(2,'0');
+}
+function makeTrackControls() {
+  tracks.forEach((track, i) => {
+    const row = document.createElement('div');
+    row.className = 'track';
+    const head = document.createElement('div');
+    head.className = 'track-head';
+    const name = document.createElement('span');
+    name.textContent = track.name;
+    const value = document.createElement('span');
+    value.className = 'value';
+    value.textContent = '100%';
+    head.append(name, value);
+    const slider = document.createElement('input');
+    slider.type = 'range'; slider.min = '0'; slider.max = '150';
+    slider.step = '1'; slider.value = '100';
+    slider.setAttribute('aria-label', track.name + ' volume');
+    slider.addEventListener('input', () => {
+      value.textContent = slider.value + '%';
+      if (gains[i] && ctx) gains[i].gain.setTargetAtTime(
+        Number(slider.value)/100, ctx.currentTime, 0.012
+      );
+    });
+    row.append(head, slider);
+    trackBox.append(row);
+  });
+}
+function stopSources() {
+  sources.forEach(s => { try { s.stop(); } catch(e) {} });
+  sources = [];
+}
+function startSources(at) {
+  stopSources();
+  sources = decoded.map((buffer, i) => {
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.connect(gains[i]);
+    source.start(0, Math.min(at, Math.max(0, buffer.duration - 0.01)));
+    return source;
+  });
+  startAt = ctx.currentTime - at;
+  playing = true;
+  playBtn.textContent = 'Pause';
+  tick();
+}
+function tick() {
+  if (!playing) return;
+  offset = Math.min(duration, ctx.currentTime - startAt);
+  seek.value = String(Math.round((offset/duration)*1000));
+  currentEl.textContent = timeText(offset);
+  if (offset >= duration) {
+    playing = false; offset = 0; stopSources();
+    playBtn.textContent = 'Play';
+    seek.value = '0'; currentEl.textContent = '0:00';
+    return;
+  }
+  raf = requestAnimationFrame(tick);
+}
+playBtn.addEventListener('click', async () => {
+  if (!ctx) return;
+  await ctx.resume();
+  if (playing) {
+    offset = Math.min(duration, ctx.currentTime - startAt);
+    playing = false; stopSources(); cancelAnimationFrame(raf);
+    playBtn.textContent = 'Play';
+  } else {
+    if (offset >= duration) offset = 0;
+    startSources(offset);
+  }
+});
+seek.addEventListener('input', () => {
+  if (!duration) return;
+  const wasPlaying = playing;
+  offset = duration * Number(seek.value)/1000;
+  currentEl.textContent = timeText(offset);
+  if (wasPlaying) startSources(offset);
+});
+function wavBlob(buffer) {
+  const channels = buffer.numberOfChannels, frames = buffer.length;
+  const bytes = 44 + frames * channels * 2;
+  const out = new ArrayBuffer(bytes), view = new DataView(out);
+  const write = (o,s) => { for(let i=0;i<s.length;i++) view.setUint8(o+i,s.charCodeAt(i)); };
+  write(0,'RIFF'); view.setUint32(4,bytes-8,true); write(8,'WAVE');
+  write(12,'fmt '); view.setUint32(16,16,true); view.setUint16(20,1,true);
+  view.setUint16(22,channels,true); view.setUint32(24,buffer.sampleRate,true);
+  view.setUint32(28,buffer.sampleRate*channels*2,true);
+  view.setUint16(32,channels*2,true); view.setUint16(34,16,true);
+  write(36,'data'); view.setUint32(40,frames*channels*2,true);
+  let pos=44;
+  for(let i=0;i<frames;i++) for(let c=0;c<channels;c++) {
+    let sample=Math.max(-1,Math.min(1,buffer.getChannelData(c)[i]));
+    view.setInt16(pos, sample<0 ? sample*32768 : sample*32767, true); pos+=2;
+  }
+  return new Blob([out],{type:'audio/wav'});
+}
+downloadBtn.addEventListener('click', async () => {
+  downloadBtn.disabled = true; statusEl.textContent = 'Rendering your current mix…';
+  try {
+    const sampleRate = decoded[0].sampleRate;
+    const frames = Math.ceil(duration * sampleRate);
+    const offline = new OfflineAudioContext(decoded[0].numberOfChannels, frames, sampleRate);
+    decoded.forEach((buffer,i) => {
+      const source=offline.createBufferSource(), gain=offline.createGain();
+      source.buffer=buffer;
+      const slider=trackBox.children[i].querySelector('input');
+      gain.gain.value=Number(slider.value)/100;
+      source.connect(gain); gain.connect(offline.destination); source.start(0);
+    });
+    const rendered=await offline.startRendering();
+    const blob=wavBlob(rendered), url=URL.createObjectURL(blob);
+    const a=document.createElement('a'); a.href=url; a.download='custom_mix.wav';
+    a.click(); URL.revokeObjectURL(url);
+    statusEl.textContent='Mix downloaded.';
+  } catch(e) { statusEl.textContent='Could not render mix: '+e.message; }
+  downloadBtn.disabled=false;
+});
+async function init() {
+  makeTrackControls();
+  try {
+    ctx = new (window.AudioContext || window.webkitAudioContext)();
+    for (const track of tracks) {
+      const response = await fetch(track.data);
+      const bytes = await response.arrayBuffer();
+      decoded.push(await ctx.decodeAudioData(bytes));
+    }
+    duration = Math.min(...decoded.map(b => b.duration));
+    decoded.forEach((buffer,i) => {
+      const gain=ctx.createGain(); gain.gain.value=1;
+      gain.connect(ctx.destination); gains.push(gain);
+    });
+    durationEl.textContent=timeText(duration);
+    playBtn.disabled=false; playBtn.textContent='Play';
+    seek.disabled=false; downloadBtn.disabled=false;
+    statusEl.textContent='Ready. Move any slider while audio is playing — changes apply immediately.';
+  } catch(e) {
+    statusEl.textContent='Audio could not load in this browser: '+e.message;
+  }
+}
+init();
+</script>
+</body>
+</html>
+""".replace("__TRACKS__", tracks_json)
 
 
 if "results" not in st.session_state:
@@ -382,139 +544,27 @@ if st.session_state.results:
     st.caption(f"Song: {result['source']}")
 
     if stem_paths:
-        st.markdown("### 🎚️ Adjust your tracks")
         st.caption(
-            "Change each track's volume, or mute it. "
-            "The custom mix below updates when you change a control."
+            "Adjust vocals and instruments independently. Slider changes happen "
+            "inside your browser and do not rerun Demucs or reload the separated tracks."
         )
+        mixer_html = make_mixer_html(stem_paths)
+        components.html(mixer_html, height=470, scrolling=False)
 
-        volumes = {}
-        muted_stems = []
-
-        for path in stem_paths:
-            stem_name = path.stem.replace("_", " ").title()
-
-            with st.container(border=True):
-                left, right = st.columns([4, 1])
-
-                with left:
-                    st.markdown(f"**{stem_name}**")
-
-                with right:
-                    is_muted = st.checkbox(
-                        "Mute",
-                        value=False,
-                        key=f"mute_{path.stem}",
+        with st.expander("Original separated tracks and downloads"):
+            columns = st.columns(2)
+            for index, path in enumerate(stem_paths):
+                with columns[index % 2]:
+                    st.markdown(f"**{path.stem.replace('_', ' ').title()}**")
+                    st.download_button(
+                        f"Download {path.name}",
+                        data=path.read_bytes(),
+                        file_name=path.name,
+                        mime="audio/wav",
+                        key=f"original_download_{path.name}",
                     )
-
-                volume = st.slider(
-                    f"{stem_name} volume",
-                    min_value=0,
-                    max_value=200,
-                    value=100,
-                    step=5,
-                    key=f"volume_{path.stem}",
-                    disabled=is_muted,
-                )
-
-                volumes[path.stem] = 0 if is_muted else volume
-
-        st.markdown("### Separation strength")
-
-        separation_strength = st.slider(
-            "Original mix ↔ Custom stem mix",
-            min_value=0,
-            max_value=100,
-            value=100,
-            step=5,
-            help=(
-                "0% plays the reconstructed original mix. "
-                "100% plays the mix made from your volume and mute settings."
-            ),
-        )
-
-        try:
-            final_mix, sample_rate = build_custom_mix(
-                stem_paths,
-                volumes,
-                separation_strength,
-            )
-
-            final_mix_data = wav_bytes(final_mix, sample_rate)
-
-            st.markdown("### 🎧 Your custom mix")
-            st.audio(final_mix_data, format="audio/wav")
-
-            mix_name = f"{safe_name(Path(result['source']).stem)}_custom_mix.wav"
-
-            st.download_button(
-                "⬇️ Download custom mix (WAV)",
-                data=final_mix_data,
-                file_name=mix_name,
-                mime="audio/wav",
-                type="primary",
-                use_container_width=True,
-            )
-
-            adjusted_folder = Path(result["folder"]).parent / "adjusted"
-
-            adjusted_files = create_adjusted_stems(
-                stem_paths,
-                volumes,
-                adjusted_folder,
-            )
-
-            with st.expander("Download individual adjusted tracks"):
-                columns = st.columns(2)
-
-                for index, adjusted_path in enumerate(adjusted_files):
-                    with columns[index % 2]:
-                        st.markdown(
-                            f"**{adjusted_path.stem.replace('_adjusted', '').replace('_', ' ').title()}**"
-                        )
-
-                        st.download_button(
-                            f"Download {adjusted_path.name}",
-                            data=adjusted_path.read_bytes(),
-                            file_name=adjusted_path.name,
-                            mime="audio/wav",
-                            key=f"adjusted_download_{adjusted_path.name}",
-                        )
-
-            zip_path = adjusted_folder / "adjusted_stems.zip"
-            make_zip(adjusted_files, zip_path)
-
-            st.download_button(
-                "📦 Download all adjusted tracks (ZIP)",
-                data=zip_path.read_bytes(),
-                file_name="adjusted_stems.zip",
-                mime="application/zip",
-                use_container_width=True,
-            )
-
-            with st.expander("Original separated tracks"):
-                original_columns = st.columns(2)
-
-                for index, path in enumerate(stem_paths):
-                    with original_columns[index % 2]:
-                        st.markdown(f"**{path.stem.replace('_', ' ').title()}**")
-                        st.audio(path.read_bytes(), format="audio/wav")
-
-                        st.download_button(
-                            f"Download original {path.name}",
-                            data=path.read_bytes(),
-                            file_name=path.name,
-                            mime="audio/wav",
-                            key=f"original_download_{path.name}",
-                        )
-
-        except Exception as exc:
-            st.error("Could not build the custom audio mix.")
-            st.exception(exc)
-
     else:
         st.warning("The previous output files are no longer available. Run separation again.")
-
 else:
     st.info("Upload a song and run separation to open the mixer.")
 
@@ -528,10 +578,10 @@ with st.expander("ℹ️ Supported formats and notes"):
         "4-stem mode creates vocals, drums, bass and other."
     )
     st.write(
-        "The mixer combines the already-separated WAV stems. "
-        "Changing a mixer control does not run Demucs again."
+        "The browser mixer adjusts the already-separated WAV stems live. "
+        "Moving a volume slider does not rerun Demucs or reload the tracks."
     )
     st.write(
-        "The audio player supports play, pause and seeking. "
-        "Changing a slider causes the app to rebuild the preview, so playback may restart."
+        "The browser mixer supports play, pause, seeking, and instant volume changes. "
+        "The current slider mix can be downloaded as a WAV file."
     )
